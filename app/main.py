@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -28,6 +28,7 @@ log = logging.getLogger("radar")
 STATIC = Path(__file__).parent / "static"
 PASSWORD = os.environ.get("RADAR_PASSWORD", "")
 INGEST_TOKEN = os.environ.get("RADAR_INGEST_TOKEN", "")
+FEED_TOKEN = os.environ.get("RADAR_FEED_TOKEN", "")   # the task feed (/api/feed) for other apps; off when empty
 SECRET = os.environ.get("RADAR_SECRET") or hashlib.sha256(("radar:" + PASSWORD).encode()).hexdigest()
 LOCAL_MODE = os.environ.get("RADAR_LOCAL") == "1"  # one-command Mac install: bound to 127.0.0.1, no password
 COOKIE = "radar_session"
@@ -77,6 +78,12 @@ async def auth(request: Request, call_next):
                 origin and request.method not in ("GET", "HEAD", "OPTIONS")
                 and origin.split("://", 1)[-1].rsplit(":", 1)[0].strip("[]") not in ("127.0.0.1", "localhost", "::1")):
             return Response("forbidden", status_code=403)
+    if path == "/api/feed" or path.startswith("/api/feed/"):
+        # The feed has its own token instead of the password, and shows only the tasks themselves (no messages).
+        got = request.headers.get("authorization", "")
+        if not FEED_TOKEN or not hmac.compare_digest(got.encode(), f"Bearer {FEED_TOKEN}".encode()):
+            return Response(status_code=401 if FEED_TOKEN else 404)
+        return await call_next(request)
     if PASSWORD and path not in OPEN_PATHS and not (path == "/mcp" or path.startswith("/mcp/")):
         if not hmac.compare_digest(request.cookies.get(COOKIE, ""), _session_value()):
             if path.startswith("/api/"):
@@ -297,6 +304,45 @@ def _set_status(tid: int, status: str, note: str | None = None) -> dict:
     with db.tx() as conn:
         conn.execute("UPDATE tasks SET status=?, status_note=?, updated_at=? WHERE id=?", (status, note, db.now_iso(), tid))
     return _task_out(_get_task(tid))
+
+
+# ---------------------------------------------------------------- task feed (for other apps)
+FEED_DONE_DAYS = 7
+
+
+@app.get("/api/feed")
+def task_feed(request: Request):
+    """Open tasks, plus the ones done in the last week, in a small documented shape other apps can show as a list
+    (Pinkas's connected lists, a Telegram bot, a dashboard). Only the task itself: never the chat messages behind it.
+    Format: docs/feed.md."""
+    since = (datetime.now(timezone.utc) - timedelta(days=FEED_DONE_DAYS)).isoformat(timespec="seconds")
+    rows = db.rows("SELECT id, title, details, due_date, start_time, status FROM tasks "
+                   "WHERE status = 'open' OR (status = 'done' AND updated_at >= ?) "
+                   "ORDER BY status = 'done', CASE WHEN due_date IS NULL THEN 1 ELSE 0 END, due_date, start_time, id DESC",
+                   (since,))
+    link = mcp_server.PUBLIC_URL or str(request.base_url).rstrip("/")
+    items = []
+    for t in rows:
+        it = {"id": str(t["id"]), "text": t["title"], "done": t["status"] == "done"}
+        if t["due_date"]:
+            it["due"] = t["due_date"] + (f" {t['start_time']}" if t["start_time"] else "")
+        if t["details"]:
+            it["note"] = t["details"]
+        items.append(it)
+    return {"name": "Chatter Radar", "description": f"Tasks Chatter Radar found in your chats. To edit them: {link}",
+            "items": items, "done_url": "/api/feed/{id}/done", "reopen_url": "/api/feed/{id}/reopen"}
+
+
+@app.post("/api/feed/{tid}/done")
+def feed_done(tid: int):
+    t = _set_status(tid, "done")
+    return {"id": str(t["id"]), "done": True}
+
+
+@app.post("/api/feed/{tid}/reopen")
+def feed_reopen(tid: int):
+    t = task_reopen(tid)
+    return {"id": str(t["id"]), "done": False}
 
 
 @app.post("/api/tasks/{tid}/done")
